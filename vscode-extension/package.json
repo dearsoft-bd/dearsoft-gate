@@ -2,8 +2,9 @@
   "name": "dearsoft-gate-vscode",
   "displayName": "DearSoft-Gate (Gemini, Codex & Claude)",
   "description": "Standalone CC-Switch replacement inside VS Code: configure, auto-fix, fallback, and run Gemini, Codex, and Claude CLIs with local API.",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "publisher": "dearsoft",
+  "icon": "media/icon.png",
   "engines": {
     "vscode": "^1.80.0"
   },

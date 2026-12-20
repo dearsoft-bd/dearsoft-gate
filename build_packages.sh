@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="2.0.0"
+VERSION="3.0.0"
 PKG_NAME="dearsoft-gate"
 DIST="$ROOT/dist"
 BUILD="$ROOT/.build"
@@ -11,8 +11,9 @@ rm -rf "$DIST" "$BUILD"
 mkdir -p "$DIST" "$BUILD"
 
 PORTABLE_DIR="$BUILD/${PKG_NAME}-${VERSION}"
-mkdir -p "$PORTABLE_DIR/windows"
+mkdir -p "$PORTABLE_DIR/windows" "$PORTABLE_DIR/assets"
 cp -r "$ROOT/dearsoft_gate" "$PORTABLE_DIR/"
+cp "$ROOT/assets/icon.png" "$ROOT/assets/icon.ico" "$PORTABLE_DIR/assets/"
 cp "$ROOT/install.sh" "$ROOT/README.md" "$PORTABLE_DIR/"
 cp "$ROOT/windows/install.ps1" "$ROOT/windows/Start-DearSoft-Gate.bat" "$PORTABLE_DIR/windows/"
 chmod +x "$PORTABLE_DIR/install.sh"
@@ -21,8 +22,10 @@ tar -C "$BUILD" -czf "$DIST/${PKG_NAME}-${VERSION}.tar.gz" "${PKG_NAME}-${VERSIO
 (cd "$BUILD" && zip -rq "$DIST/${PKG_NAME}-${VERSION}.zip" "${PKG_NAME}-${VERSION}")
 
 DEB_ROOT="$BUILD/deb"
-mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/lib/dearsoft-gate" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications"
+mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/lib/dearsoft-gate" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps"
 cp -r "$ROOT/dearsoft_gate" "$DEB_ROOT/usr/lib/dearsoft-gate/"
+cp "$ROOT/assets/icon.png" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/dearsoft-gate.png"
+chmod 0644 "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/dearsoft-gate.png"
 
 cat > "$DEB_ROOT/usr/bin/dearsoft-gate" <<'EOF'
 #!/usr/bin/env bash
@@ -36,6 +39,7 @@ Type=Application
 Name=DearSoft-Gate
 Comment=Standalone Local AI Gateway for Gemini, Codex & Claude (No CC-Switch)
 Exec=/usr/bin/dearsoft-gate app
+Icon=dearsoft-gate
 Terminal=false
 Categories=Development;Utility;
 EOF

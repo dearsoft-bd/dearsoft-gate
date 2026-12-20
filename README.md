@@ -15,14 +15,14 @@
 ## Quick Install
 - **Ubuntu / Debian:**
   ```bash
-  sudo dpkg -i dearsoft-gate_2.0.0_all.deb
+  sudo dpkg -i dearsoft-gate_3.0.0_all.deb
   ```
 - **Portable Linux:**
   ```bash
-  tar -xzf dearsoft-gate-2.0.0.tar.gz && cd dearsoft-gate-2.0.0 && bash install.sh
+  tar -xzf dearsoft-gate-3.0.0.tar.gz && cd dearsoft-gate-3.0.0 && bash install.sh
   ```
 - **Windows:** Extract `.zip` and double-click `windows\Start-DearSoft-Gate.bat`.
-- **VS Code Extension:** Install `dearsoft-gate-vscode-2.0.0.vsix`.
+- **VS Code Extension:** Install `dearsoft-gate-vscode-3.0.0.vsix`.
 
 ## CLI Commands
 ```bash
