@@ -12,6 +12,7 @@ Pure Python 3.10+ stdlib (zero third-party dependencies, no CC-Switch needed).
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -191,10 +193,10 @@ def enforce_permanent_fix(cfg: dict[str, Any], clean_oauth: bool = True) -> list
             if re.search(r'^\s*base_url\s*=', txt, flags=re.M):
                 txt = re.sub(r'^(\s*base_url\s*=).*$', rf'\1 "{desired_v1}"', txt, flags=re.M)
             else:
-                txt += f'\n[model_providers.custom]\nname = "DearSoft-Gate"\nbase_url = "{desired_v1}"\nwire_api = "chat"\nrequires_openai_auth = true\n'
-            # Ensure wire_api uses chat completions when talking to DearSoft-Gate
-            if re.search(r'^\s*wire_api\s*=\s*"responses"', txt, flags=re.M):
-                txt = re.sub(r'^(\s*wire_api\s*=).*$', r'\1 "chat"', txt, flags=re.M)
+                txt += f'\n[model_providers.custom]\nname = "DearSoft-Gate"\nbase_url = "{desired_v1}"\nwire_api = "responses"\nrequires_openai_auth = true\n'
+            # Modern Codex CLI requires wire_api = "responses"
+            if re.search(r'^\s*wire_api\s*=\s*"chat"', txt, flags=re.M):
+                txt = re.sub(r'^(\s*wire_api\s*=).*$', r'\1 "responses"', txt, flags=re.M)
             if txt != orig:
                 toml_path.write_text(txt, encoding="utf-8")
                 actions.append("codex:config.toml")
@@ -218,7 +220,7 @@ def enforce_permanent_fix(cfg: dict[str, Any], clean_oauth: bool = True) -> list
                 f'[model_providers.custom]\n'
                 f'name = "DearSoft-Gate"\n'
                 f'base_url = "{desired_v1}"\n'
-                f'wire_api = "chat"\n'
+                f'wire_api = "responses"\n'
                 f'requires_openai_auth = true\n'
             )
             toml_path.write_text(toml_text, encoding="utf-8")
@@ -989,16 +991,53 @@ class GateHandler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         raw = self.rfile.read(length) if length > 0 else b"{}"
+        enc = (self.headers.get("Content-Encoding") or "").lower().strip()
         try:
+            if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            elif enc == "deflate":
+                raw = zlib.decompress(raw)
+            elif enc == "zstd" or raw[:4] == b"\x28\xb5\x2f\xfd":
+                try:
+                    import zstandard
+                    raw = zstandard.ZstdDecompressor().decompress(raw)
+                except ImportError:
+                    import subprocess as _sp
+                    raw = _sp.check_output(["zstd", "-dc"], input=raw)
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception as exc:
             self._send_error_json(400, f"Invalid JSON body: {exc}", "INVALID_ARGUMENT")
             return None
 
+    def _send_sse(self, events: list[str]) -> None:
+        raw = "".join(events).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_HEAD(self) -> None:
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        if path in ("/", "/health", "/api/hello", "/v1/models", "/v1beta/models"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+
+        if path == "/api/hello":
+            self._send_json(200, {"status": "ok", "service": "dearsoft-gate"})
+            return
 
         if path == "/ui":
             raw = UI_HTML.encode("utf-8")
@@ -1105,7 +1144,16 @@ class GateHandler(BaseHTTPRequestHandler):
                 return
             try:
                 res, _, _ = _call_openai_chat(payload, client_key)
-                self._send_json(200, res)
+                if payload.get("stream"):
+                    choice = (res.get("choices") or [{}])[0]
+                    text = (choice.get("message") or {}).get("content") or ""
+                    cid = res.get("id") or f"chatcmpl-{uuid.uuid4().hex[:12]}"
+                    mod = res.get("model") or STATE.cfg["default_model"]
+                    c1 = json.dumps({"id": cid, "object": "chat.completion.chunk", "created": int(time.time()), "model": mod, "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]})
+                    c2 = json.dumps({"id": cid, "object": "chat.completion.chunk", "created": int(time.time()), "model": mod, "choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason") or "stop"}]})
+                    self._send_sse([f"data: {c1}\n\n", f"data: {c2}\n\n", "data: [DONE]\n\n"])
+                else:
+                    self._send_json(200, res)
             except RuntimeError as exc:
                 self._send_error_json(502, str(exc))
             return
@@ -1116,7 +1164,27 @@ class GateHandler(BaseHTTPRequestHandler):
                 return
             try:
                 res, _, _ = _call_openai_responses(payload, client_key)
-                self._send_json(200, res)
+                if payload.get("stream"):
+                    out_item = (res.get("output") or [{}])[0]
+                    text = ((out_item.get("content") or [{}])[0]).get("text") or ""
+                    rid = res.get("id") or f"resp_{uuid.uuid4().hex[:12]}"
+                    mid = out_item.get("id") or f"msg_{uuid.uuid4().hex[:12]}"
+                    ev1 = json.dumps({"type": "response.created", "response": {"id": rid, "object": "response", "status": "in_progress", "model": res.get("model")}})
+                    ev2 = json.dumps({"type": "response.output_item.added", "output_index": 0, "item": {"id": mid, "type": "message", "role": "assistant", "status": "in_progress", "content": []}})
+                    ev3 = json.dumps({"type": "response.content_part.added", "item_id": mid, "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}})
+                    ev4 = json.dumps({"type": "response.output_text.delta", "item_id": mid, "output_index": 0, "content_index": 0, "delta": text})
+                    ev5 = json.dumps({"type": "response.output_text.done", "item_id": mid, "output_index": 0, "content_index": 0, "text": text})
+                    ev6 = json.dumps({"type": "response.completed", "response": res})
+                    self._send_sse([
+                        f"event: response.created\ndata: {ev1}\n\n",
+                        f"event: response.output_item.added\ndata: {ev2}\n\n",
+                        f"event: response.content_part.added\ndata: {ev3}\n\n",
+                        f"event: response.output_text.delta\ndata: {ev4}\n\n",
+                        f"event: response.output_text.done\ndata: {ev5}\n\n",
+                        f"event: response.completed\ndata: {ev6}\n\n",
+                    ])
+                else:
+                    self._send_json(200, res)
             except RuntimeError as exc:
                 self._send_error_json(502, str(exc))
             return
@@ -1128,7 +1196,25 @@ class GateHandler(BaseHTTPRequestHandler):
                 return
             try:
                 res, _, _ = _call_claude_messages(payload, client_key)
-                self._send_json(200, res)
+                if payload.get("stream"):
+                    text = ((res.get("content") or [{}])[0]).get("text") or ""
+                    usage = res.get("usage") or {"input_tokens": 0, "output_tokens": 0}
+                    e1 = json.dumps({"type": "message_start", "message": {"id": res.get("id"), "type": "message", "role": "assistant", "model": res.get("model"), "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": usage.get("input_tokens", 0), "output_tokens": 0}}})
+                    e2 = json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+                    e3 = json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+                    e4 = json.dumps({"type": "content_block_stop", "index": 0})
+                    e5 = json.dumps({"type": "message_delta", "delta": {"stop_reason": res.get("stop_reason") or "end_turn", "stop_sequence": None}, "usage": {"output_tokens": usage.get("output_tokens", 0)}})
+                    e6 = json.dumps({"type": "message_stop"})
+                    self._send_sse([
+                        f"event: message_start\ndata: {e1}\n\n",
+                        f"event: content_block_start\ndata: {e2}\n\n",
+                        f"event: content_block_delta\ndata: {e3}\n\n",
+                        f"event: content_block_stop\ndata: {e4}\n\n",
+                        f"event: message_delta\ndata: {e5}\n\n",
+                        f"event: message_stop\ndata: {e6}\n\n",
+                    ])
+                else:
+                    self._send_json(200, res)
             except RuntimeError as exc:
                 self._send_error_json(502, str(exc))
             return
