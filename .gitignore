@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.build/
+dist/*.deb
+dist/*.tar.gz
+dist/*.zip
+dist/*.vsix
+vscode-extension/python/

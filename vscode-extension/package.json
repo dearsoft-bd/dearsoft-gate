@@ -1,0 +1,56 @@
+{
+  "name": "dearsoft-gate-vscode",
+  "displayName": "DearSoft-Gate (Gemini, Codex & Claude)",
+  "description": "Standalone CC-Switch replacement inside VS Code: configure, auto-fix, fallback, and run Gemini, Codex, and Claude CLIs with local API.",
+  "version": "2.0.0",
+  "publisher": "dearsoft",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other",
+    "Machine Learning"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "dearsoft-gate",
+          "title": "DearSoft-Gate",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "dearsoft-gate": [
+        {
+          "type": "webview",
+          "id": "dearsoftGate.panel",
+          "name": "Gateway & CLI Switch"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "dearsoftGate.openPanel",
+        "title": "DearSoft-Gate: Open Control Panel"
+      },
+      {
+        "command": "dearsoftGate.fixAll",
+        "title": "DearSoft-Gate: Permanent Fix All (Gemini+Codex+Claude)"
+      },
+      {
+        "command": "dearsoftGate.testAll",
+        "title": "DearSoft-Gate: Test All Routes"
+      },
+      {
+        "command": "dearsoftGate.openApp",
+        "title": "DearSoft-Gate: Open Control Center App"
+      }
+    ]
+  }
+}
