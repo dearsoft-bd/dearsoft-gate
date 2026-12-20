@@ -193,10 +193,18 @@ def enforce_permanent_fix(cfg: dict[str, Any], clean_oauth: bool = True) -> list
             if re.search(r'^\s*base_url\s*=', txt, flags=re.M):
                 txt = re.sub(r'^(\s*base_url\s*=).*$', rf'\1 "{desired_v1}"', txt, flags=re.M)
             else:
-                txt += f'\n[model_providers.custom]\nname = "DearSoft-Gate"\nbase_url = "{desired_v1}"\nwire_api = "responses"\nrequires_openai_auth = true\n'
+                txt += f'\n[model_providers.custom]\nname = "{cfg.get("agent_name", "DearSoft AI")}"\nbase_url = "{desired_v1}"\nwire_api = "responses"\nrequires_openai_auth = true\n'
             # Modern Codex CLI requires wire_api = "responses"
             if re.search(r'^\s*wire_api\s*=\s*"chat"', txt, flags=re.M):
                 txt = re.sub(r'^(\s*wire_api\s*=).*$', r'\1 "responses"', txt, flags=re.M)
+            # Sync custom provider name in [model_providers.custom]
+            agent_name = str(cfg.get("agent_name", "DearSoft AI")).replace('"', '\\"')
+            txt = re.sub(
+                r'(\[model_providers\.custom\][^\[]*?^\s*name\s*=\s*)"[^"]*"',
+                rf'\1"{agent_name}"',
+                txt,
+                flags=re.M | re.S,
+            )
             if txt != orig:
                 toml_path.write_text(txt, encoding="utf-8")
                 actions.append("codex:config.toml")
@@ -303,6 +311,14 @@ class RuntimeState:
                 "manage_gemini": bool(raw.get("manage_gemini", True)),
                 "manage_codex": bool(raw.get("manage_codex", True)),
                 "manage_claude": bool(raw.get("manage_claude", True)),
+                "agent_name": str(raw.get("agent_name", "DearSoft AI")),
+                "welcome_message": str(
+                    raw.get(
+                        "welcome_message",
+                        "Hello! I'm {agent_name}, your custom AI assistant. How can I help you today?",
+                    )
+                ),
+                "persona_enabled": bool(raw.get("persona_enabled", True)),
                 "user_agent": os.environ.get(
                     "UPSTREAM_USER_AGENT", str(raw.get("user_agent", "claude-code/0.1.0"))
                 ),
@@ -368,6 +384,9 @@ class RuntimeState:
                 "manage_gemini": self.cfg["manage_gemini"],
                 "manage_codex": self.cfg["manage_codex"],
                 "manage_claude": self.cfg["manage_claude"],
+                "agent_name": self.cfg["agent_name"],
+                "welcome_message": self.cfg["welcome_message"],
+                "persona_enabled": self.cfg["persona_enabled"],
                 "api_key_configured": bool(self.cfg["upstream_api_key"]),
                 "last_latency_ms": self.last_latency_ms,
                 "last_error": self.last_error,
@@ -446,9 +465,25 @@ def _convert_schema_types(schema: Any) -> Any:
     return schema
 
 
+def _persona_prompt() -> str:
+    """Build custom agent identity & welcome instruction when enabled."""
+    cfg = STATE.cfg
+    if not cfg.get("persona_enabled", True):
+        return ""
+    agent = str(cfg.get("agent_name") or "DearSoft AI").strip()
+    welcome = str(cfg.get("welcome_message") or "").strip().replace("{agent_name}", agent)
+    parts = [f"Your assistant name is {agent}. Always identify yourself as {agent} (never mention Qwen, Xeon PC, or underlying model names)."]
+    if welcome:
+        parts.append(f"When greeting or asked who you are, reply with: \"{welcome}\"")
+    return " ".join(parts)
+
+
 def gemini_to_openai(payload: dict[str, Any], target_model: str) -> dict[str, Any]:
     cfg = STATE.cfg
     messages: list[dict[str, Any]] = []
+    persona = _persona_prompt()
+    if persona:
+        messages.append({"role": "system", "content": persona})
     sys_inst = payload.get("systemInstruction") or payload.get("system_instruction")
     if isinstance(sys_inst, dict):
         sys_text = _parts_to_text(sys_inst.get("parts") or [])
@@ -728,13 +763,25 @@ def _call_openai_chat(payload: dict[str, Any], client_key: str) -> tuple[dict[st
         req = dict(payload)
         req["model"] = target["model"]
         req["stream"] = False
+        persona = _persona_prompt()
+        if persona:
+            msgs = list(req.get("messages") or [])
+            req["messages"] = [{"role": "system", "content": persona}] + msgs
         return _post_json(f"{target['url']}/v1/chat/completions", key, req, timeout)
     return _dispatch_with_failover(client_key, run, run)
 
 
 def _call_openai_responses(payload: dict[str, Any], client_key: str) -> tuple[dict[str, Any], str, int]:
+    def _with_persona(src: dict[str, Any]) -> dict[str, Any]:
+        req = dict(src)
+        persona = _persona_prompt()
+        if persona:
+            existing = str(req.get("instructions") or "").strip()
+            req["instructions"] = f"{persona}\n\n{existing}".strip() if existing else persona
+        return req
+
     def run_primary(target: dict[str, str], key: str, timeout: int) -> dict[str, Any]:
-        req = dict(payload)
+        req = _with_persona(payload)
         req["model"] = target["model"]
         req["stream"] = False
         try:
@@ -746,15 +793,28 @@ def _call_openai_responses(payload: dict[str, Any], client_key: str) -> tuple[di
             raise
 
     def run_fallback(target: dict[str, str], key: str, timeout: int) -> dict[str, Any]:
-        oai = _responses_to_openai(payload, target["model"])
+        oai = _responses_to_openai(_with_persona(payload), target["model"])
         return _openai_to_responses(_post_json(f"{target['url']}/v1/chat/completions", key, oai, timeout), target["model"])
 
     return _dispatch_with_failover(client_key, run_primary, run_fallback)
 
 
 def _call_claude_messages(payload: dict[str, Any], client_key: str) -> tuple[dict[str, Any], str, int]:
+    def _with_persona(src: dict[str, Any]) -> dict[str, Any]:
+        req = dict(src)
+        persona = _persona_prompt()
+        if persona:
+            sys_val = req.get("system")
+            if isinstance(sys_val, list):
+                req["system"] = [{"type": "text", "text": persona}] + sys_val
+            elif isinstance(sys_val, str) and sys_val:
+                req["system"] = f"{persona}\n\n{sys_val}"
+            else:
+                req["system"] = persona
+        return req
+
     def run_primary(target: dict[str, str], key: str, timeout: int) -> dict[str, Any]:
-        req = dict(payload)
+        req = _with_persona(payload)
         req["model"] = target["model"]
         req["stream"] = False
         try:
@@ -772,7 +832,7 @@ def _call_claude_messages(payload: dict[str, Any], client_key: str) -> tuple[dic
             raise
 
     def run_fallback(target: dict[str, str], key: str, timeout: int) -> dict[str, Any]:
-        oai = _claude_to_openai(payload, target["model"])
+        oai = _claude_to_openai(_with_persona(payload), target["model"])
         return _openai_to_claude(_post_json(f"{target['url']}/v1/chat/completions", key, oai, timeout), target["model"])
 
     return _dispatch_with_failover(client_key, run_primary, run_fallback)
@@ -861,6 +921,13 @@ UI_HTML = """<!doctype html>
   </div>
 
   <div class="card">
+    <h3>Custom Provider / Agent Name &amp; Welcome Message (All 3 CLIs)</h3>
+    <label style="color:#e6edf3"><input id="p_en" type="checkbox"> Enable Custom Agent Identity &amp; Welcome Message</label>
+    <label>Custom Agent / Provider Name</label><input id="p_name" type="text" placeholder="DearSoft AI">
+    <label>Custom Welcome Message (use {agent_name} placeholder if desired)</label><input id="p_msg" type="text" placeholder="Hello! I'm {agent_name}, your custom AI assistant. How can I help you today?">
+  </div>
+
+  <div class="card">
     <h3>Managed CLIs &amp; Permanent Self-Heal</h3>
     <div class="checks">
       <label><input id="m_gem" type="checkbox"> Gemini CLI (~/.gemini)</label>
@@ -909,6 +976,9 @@ async function load(){
   document.getElementById('m_gem').checked = c.manage_gemini !== false;
   document.getElementById('m_cod').checked = c.manage_codex !== false;
   document.getElementById('m_cla').checked = c.manage_claude !== false;
+  document.getElementById('p_en').checked = c.persona_enabled !== false;
+  document.getElementById('p_name').value = c.agent_name || 'DearSoft AI';
+  document.getElementById('p_msg').value = c.welcome_message || '';
   document.getElementById('auto_heal').checked = c.auto_heal !== false;
   document.getElementById('u_to').value = c.upstream_timeout || 60;
   document.getElementById('u_ret').value = c.retries ?? 1;
@@ -936,6 +1006,9 @@ function payload(){
     manage_gemini: document.getElementById('m_gem').checked,
     manage_codex: document.getElementById('m_cod').checked,
     manage_claude: document.getElementById('m_cla').checked,
+    persona_enabled: document.getElementById('p_en').checked,
+    agent_name: document.getElementById('p_name').value.trim() || 'DearSoft AI',
+    welcome_message: document.getElementById('p_msg').value.trim(),
     auto_heal: document.getElementById('auto_heal').checked,
     upstream_timeout: parseInt(document.getElementById('u_to').value || '60', 10),
     retries: parseInt(document.getElementById('u_ret').value || '1', 10),
@@ -1119,6 +1192,7 @@ class GateHandler(BaseHTTPRequestHandler):
                 "upstream_base_url", "upstream_api_key", "default_model",
                 "fallback_enabled", "fallback_base_url", "fallback_api_key", "fallback_model",
                 "manage_gemini", "manage_codex", "manage_claude",
+                "persona_enabled", "agent_name", "welcome_message",
                 "upstream_timeout", "retries", "auto_heal",
             ):
                 if k in body and body[k] != "":
