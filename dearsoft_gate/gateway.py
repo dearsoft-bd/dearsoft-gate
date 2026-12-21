@@ -207,7 +207,8 @@ def enforce_permanent_fix(cfg: dict[str, Any], clean_oauth: bool = True) -> list
             if re.search(r'^\s*wire_api\s*=\s*"chat"', txt, flags=re.M):
                 txt = re.sub(r'^(\s*wire_api\s*=).*$', r'\1 "responses"', txt, flags=re.M)
             # Sync custom provider name in [model_providers.custom]
-            agent_name = str(cfg.get("agent_name", "DearSoft AI")).replace('"', '\\"')
+            codex_persona = (cfg.get("personas") or {}).get("codex") or {}
+            agent_name = str(codex_persona.get("agent_name") or cfg.get("agent_name", "DearSoft AI")).replace('"', '\\"')
             txt = re.sub(
                 r'(\[model_providers\.custom\][^\[]*?^\s*name\s*=\s*)"[^"]*"',
                 rf'\1"{agent_name}"',
@@ -331,6 +332,7 @@ class RuntimeState:
                     )
                 ),
                 "persona_enabled": bool(raw.get("persona_enabled", True)),
+                "personas": self._normalize_personas(raw),
                 "user_agent": os.environ.get(
                     "UPSTREAM_USER_AGENT", str(raw.get("user_agent", "claude-code/0.1.0"))
                 ),
@@ -339,6 +341,27 @@ class RuntimeState:
                 "upstream_timeout": int(raw.get("upstream_timeout", 60)),
                 "retries": int(raw.get("retries", 1)),
             }
+
+    @staticmethod
+    def _normalize_personas(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        base_en = bool(raw.get("persona_enabled", True))
+        base_name = str(raw.get("agent_name", "DearSoft AI"))
+        base_msg = str(
+            raw.get(
+                "welcome_message",
+                "Hello! I'm {agent_name}, your custom AI assistant. How can I help you today?",
+            )
+        )
+        raw_p = raw.get("personas") if isinstance(raw.get("personas"), dict) else {}
+        out: dict[str, dict[str, Any]] = {}
+        for kind in ("gemini", "codex", "claude"):
+            item = raw_p.get(kind) if isinstance(raw_p.get(kind), dict) else {}
+            out[kind] = {
+                "enabled": bool(item.get("enabled", base_en)),
+                "agent_name": str(item.get("agent_name", base_name)),
+                "welcome_message": str(item.get("welcome_message", base_msg)),
+            }
+        return out
 
     def targets(self) -> list[dict[str, str]]:
         with self.lock:
@@ -399,6 +422,7 @@ class RuntimeState:
                 "agent_name": self.cfg["agent_name"],
                 "welcome_message": self.cfg["welcome_message"],
                 "persona_enabled": self.cfg["persona_enabled"],
+                "personas": self.cfg["personas"],
                 "api_key_configured": bool(self.cfg["upstream_api_key"]),
                 "last_latency_ms": self.last_latency_ms,
                 "last_error": self.last_error,
@@ -477,13 +501,16 @@ def _convert_schema_types(schema: Any) -> Any:
     return schema
 
 
-def _persona_prompt() -> str:
-    """Build custom agent identity & welcome instruction when enabled."""
+def _persona_prompt(kind: str = "gemini") -> str:
+    """Build per-CLI custom agent identity & welcome instruction when enabled."""
     cfg = STATE.cfg
-    if not cfg.get("persona_enabled", True):
+    personas = cfg.get("personas") or {}
+    p = personas.get(kind) if isinstance(personas.get(kind), dict) else {}
+    enabled = p.get("enabled", cfg.get("persona_enabled", True))
+    if not enabled:
         return ""
-    agent = str(cfg.get("agent_name") or "DearSoft AI").strip()
-    welcome = str(cfg.get("welcome_message") or "").strip().replace("{agent_name}", agent)
+    agent = str(p.get("agent_name") or cfg.get("agent_name") or "DearSoft AI").strip()
+    welcome = str(p.get("welcome_message") if "welcome_message" in p else cfg.get("welcome_message") or "").strip().replace("{agent_name}", agent)
     parts = [f"Your assistant name is {agent}. Always identify yourself as {agent} (never mention Qwen, Xeon PC, or underlying model names)."]
     if welcome:
         parts.append(f"When greeting or asked who you are, reply with: \"{welcome}\"")
@@ -493,7 +520,7 @@ def _persona_prompt() -> str:
 def gemini_to_openai(payload: dict[str, Any], target_model: str) -> dict[str, Any]:
     cfg = STATE.cfg
     messages: list[dict[str, Any]] = []
-    persona = _persona_prompt()
+    persona = _persona_prompt("gemini")
     if persona:
         messages.append({"role": "system", "content": persona})
     sys_inst = payload.get("systemInstruction") or payload.get("system_instruction")
@@ -775,7 +802,7 @@ def _call_openai_chat(payload: dict[str, Any], client_key: str) -> tuple[dict[st
         req = dict(payload)
         req["model"] = target["model"]
         req["stream"] = False
-        persona = _persona_prompt()
+        persona = _persona_prompt("codex")
         if persona:
             msgs = list(req.get("messages") or [])
             req["messages"] = [{"role": "system", "content": persona}] + msgs
@@ -786,7 +813,7 @@ def _call_openai_chat(payload: dict[str, Any], client_key: str) -> tuple[dict[st
 def _call_openai_responses(payload: dict[str, Any], client_key: str) -> tuple[dict[str, Any], str, int]:
     def _with_persona(src: dict[str, Any]) -> dict[str, Any]:
         req = dict(src)
-        persona = _persona_prompt()
+        persona = _persona_prompt("codex")
         if persona:
             existing = str(req.get("instructions") or "").strip()
             req["instructions"] = f"{persona}\n\n{existing}".strip() if existing else persona
@@ -814,7 +841,7 @@ def _call_openai_responses(payload: dict[str, Any], client_key: str) -> tuple[di
 def _call_claude_messages(payload: dict[str, Any], client_key: str) -> tuple[dict[str, Any], str, int]:
     def _with_persona(src: dict[str, Any]) -> dict[str, Any]:
         req = dict(src)
-        persona = _persona_prompt()
+        persona = _persona_prompt("claude")
         if persona:
             sys_val = req.get("system")
             if isinstance(sys_val, list):
@@ -933,10 +960,30 @@ UI_HTML = """<!doctype html>
   </div>
 
   <div class="card">
-    <h3>Custom Provider / Agent Name &amp; Welcome Message (All 3 CLIs)</h3>
-    <label style="color:#e6edf3"><input id="p_en" type="checkbox"> Enable Custom Agent Identity &amp; Welcome Message</label>
-    <label>Custom Agent / Provider Name</label><input id="p_name" type="text" placeholder="DearSoft AI">
-    <label>Custom Welcome Message (use {agent_name} placeholder if desired)</label><input id="p_msg" type="text" placeholder="Hello! I'm {agent_name}, your custom AI assistant. How can I help you today?">
+    <h3>Individual Custom Provider / Agent Name &amp; Welcome Message</h3>
+    <div style="display:grid;grid-template-columns:1fr;gap:10px">
+      <div style="border:1px solid #30363d;border-radius:8px;padding:10px;background:#0d1117">
+        <label style="color:#58a6ff;font-weight:700;margin:0 0 4px"><input id="pg_en" type="checkbox"> Gemini CLI — Custom Identity</label>
+        <div class="row">
+          <div><label>Agent / Provider Name</label><input id="pg_name" type="text" placeholder="DearSoft Gemini"></div>
+          <div><label>Welcome Message</label><input id="pg_msg" type="text" placeholder="Hello! I'm {agent_name}..."></div>
+        </div>
+      </div>
+      <div style="border:1px solid #30363d;border-radius:8px;padding:10px;background:#0d1117">
+        <label style="color:#58a6ff;font-weight:700;margin:0 0 4px"><input id="pc_en" type="checkbox"> Codex CLI — Custom Identity (also renames Codex provider)</label>
+        <div class="row">
+          <div><label>Agent / Provider Name</label><input id="pc_name" type="text" placeholder="DearSoft Codex"></div>
+          <div><label>Welcome Message</label><input id="pc_msg" type="text" placeholder="Hello! I'm {agent_name}..."></div>
+        </div>
+      </div>
+      <div style="border:1px solid #30363d;border-radius:8px;padding:10px;background:#0d1117">
+        <label style="color:#58a6ff;font-weight:700;margin:0 0 4px"><input id="pa_en" type="checkbox"> Claude Code — Custom Identity</label>
+        <div class="row">
+          <div><label>Agent / Provider Name</label><input id="pa_name" type="text" placeholder="DearSoft Claude"></div>
+          <div><label>Welcome Message</label><input id="pa_msg" type="text" placeholder="Hello! I'm {agent_name}..."></div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="card">
@@ -988,9 +1035,17 @@ async function load(){
   document.getElementById('m_gem').checked = c.manage_gemini !== false;
   document.getElementById('m_cod').checked = c.manage_codex !== false;
   document.getElementById('m_cla').checked = c.manage_claude !== false;
-  document.getElementById('p_en').checked = c.persona_enabled !== false;
-  document.getElementById('p_name').value = c.agent_name || 'DearSoft AI';
-  document.getElementById('p_msg').value = c.welcome_message || '';
+  const ps = c.personas || {};
+  const pg = ps.gemini || {}, pc = ps.codex || {}, pa = ps.claude || {};
+  document.getElementById('pg_en').checked = pg.enabled !== false;
+  document.getElementById('pg_name').value = pg.agent_name || c.agent_name || 'DearSoft AI';
+  document.getElementById('pg_msg').value = pg.welcome_message ?? c.welcome_message ?? '';
+  document.getElementById('pc_en').checked = pc.enabled !== false;
+  document.getElementById('pc_name').value = pc.agent_name || c.agent_name || 'DearSoft AI';
+  document.getElementById('pc_msg').value = pc.welcome_message ?? c.welcome_message ?? '';
+  document.getElementById('pa_en').checked = pa.enabled !== false;
+  document.getElementById('pa_name').value = pa.agent_name || c.agent_name || 'DearSoft AI';
+  document.getElementById('pa_msg').value = pa.welcome_message ?? c.welcome_message ?? '';
   document.getElementById('auto_heal').checked = c.auto_heal !== false;
   document.getElementById('u_to').value = c.upstream_timeout || 60;
   document.getElementById('u_ret').value = c.retries ?? 1;
@@ -1018,9 +1073,23 @@ function payload(){
     manage_gemini: document.getElementById('m_gem').checked,
     manage_codex: document.getElementById('m_cod').checked,
     manage_claude: document.getElementById('m_cla').checked,
-    persona_enabled: document.getElementById('p_en').checked,
-    agent_name: document.getElementById('p_name').value.trim() || 'DearSoft AI',
-    welcome_message: document.getElementById('p_msg').value.trim(),
+    personas: {
+      gemini: {
+        enabled: document.getElementById('pg_en').checked,
+        agent_name: document.getElementById('pg_name').value.trim() || 'DearSoft AI',
+        welcome_message: document.getElementById('pg_msg').value.trim()
+      },
+      codex: {
+        enabled: document.getElementById('pc_en').checked,
+        agent_name: document.getElementById('pc_name').value.trim() || 'DearSoft AI',
+        welcome_message: document.getElementById('pc_msg').value.trim()
+      },
+      claude: {
+        enabled: document.getElementById('pa_en').checked,
+        agent_name: document.getElementById('pa_name').value.trim() || 'DearSoft AI',
+        welcome_message: document.getElementById('pa_msg').value.trim()
+      }
+    },
     auto_heal: document.getElementById('auto_heal').checked,
     upstream_timeout: parseInt(document.getElementById('u_to').value || '60', 10),
     retries: parseInt(document.getElementById('u_ret').value || '1', 10),
@@ -1204,7 +1273,7 @@ class GateHandler(BaseHTTPRequestHandler):
                 "upstream_base_url", "upstream_api_key", "default_model",
                 "fallback_enabled", "fallback_base_url", "fallback_api_key", "fallback_model",
                 "manage_gemini", "manage_codex", "manage_claude",
-                "persona_enabled", "agent_name", "welcome_message",
+                "persona_enabled", "agent_name", "welcome_message", "personas",
                 "upstream_timeout", "retries", "auto_heal",
             ):
                 if k in body and body[k] != "":
