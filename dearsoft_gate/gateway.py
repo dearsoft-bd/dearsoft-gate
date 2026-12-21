@@ -166,14 +166,23 @@ def enforce_permanent_fix(cfg: dict[str, Any], clean_oauth: bool = True) -> list
                     auth_obj = parsed
             except Exception:
                 auth_obj = {}
-        if auth_obj.get("OPENAI_API_KEY") != api_key:
-            auth_obj["OPENAI_API_KEY"] = api_key
-            auth_path.write_text(json.dumps(auth_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        needs_auth_fix = (
+            auth_obj.get("OPENAI_API_KEY") != api_key
+            or auth_obj.get("auth_mode") != "apikey"
+            or (clean_oauth and "tokens" in auth_obj)
+        )
+        if needs_auth_fix:
+            if clean_oauth and "tokens" in auth_obj:
+                bak_dir = _config_path().parent / "backups"
+                bak_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(auth_path, bak_dir / f"codex_auth.{time.strftime('%Y%m%d_%H%M%S')}.json.bak")
+            clean_auth = {"auth_mode": "apikey", "OPENAI_API_KEY": api_key}
+            auth_path.write_text(json.dumps(clean_auth, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             try:
                 os.chmod(auth_path, 0o600)
             except OSError:
                 pass
-            actions.append("codex:auth.json")
+            actions.append("codex:auth.json(apikey)")
 
         toml_path = cdir / "config.toml"
         desired_v1 = f"{gate_url}/v1"
@@ -257,6 +266,9 @@ def enforce_permanent_fix(cfg: dict[str, Any], clean_oauth: bool = True) -> list
             "ANTHROPIC_API_KEY": api_key,
             "ANTHROPIC_MODEL": model,
             "CLAUDE_CODE_SUBAGENT_MODEL": model,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
         }
         for k, v in desired_cl.items():
             if env.get(k) != v:

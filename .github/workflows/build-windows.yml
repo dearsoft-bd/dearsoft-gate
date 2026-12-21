@@ -1,0 +1,48 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'dearsoft_gate/**'
+      - 'windows_entry.py'
+      - 'assets/**'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build DearSoft-Gate-3.0.0-win64.exe
+        run: |
+          pyinstaller --onefile --noconsole --name DearSoft-Gate-3.0.0-win64 `
+            --icon assets/icon.ico `
+            --hidden-import dearsoft_gate `
+            --hidden-import dearsoft_gate.cli `
+            --hidden-import dearsoft_gate.gateway `
+            windows_entry.py
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DearSoft-Gate-3.0.0-win64
+          path: dist/DearSoft-Gate-3.0.0-win64.exe
+
+      - name: Attach to v3.0.0 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v3.0.0 dist/DearSoft-Gate-3.0.0-win64.exe --clobber
